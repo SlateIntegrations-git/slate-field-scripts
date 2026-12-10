@@ -1,0 +1,11 @@
+read -rp "Paste Cloudflare SSH CA public key: " CF_SSH_CA_KEY
+
+sudo tee /etc/ssh/ca.pub >/dev/null <<< "$CF_SSH_CA_KEY"
+
+sudo cp /etc/ssh/sshd_config /etc/ssh/sshd_config.bak.$(date +%Y%m%d%H%M%S)
+
+sudo sed -i '1i PubkeyAuthentication yes\nTrustedUserCAKeys /etc/ssh/ca.pub\n' /etc/ssh/sshd_config
+
+sudo sshd -t && sudo systemctl reload ssh
+
+echo "Cloudflare SSH CA installed and ssh reloaded successfully."

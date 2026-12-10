@@ -1,0 +1,114 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+
+permissions:
+  contents: read
+
+jobs:
+  sop:
+    name: sop / sop-checks
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: secret scan (rule 5)
+        run: |
+          version=8.30.1
+          sum=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+          dir="${RUNNER_TEMP:-/tmp}/gitleaks-$version"
+          mkdir -p "$dir"
+          curl -sSfL -o "$dir/gitleaks.tar.gz" "https://github.com/gitleaks/gitleaks/releases/download/v$version/gitleaks_${version}_linux_x64.tar.gz"
+          echo "$sum  $dir/gitleaks.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/gitleaks.tar.gz" -C "$dir" gitleaks
+          "$dir/gitleaks" git --redact --no-banner --no-color --verbose .
+
+      - name: key files and LF endings (rules 4 & 5)
+        run: |
+          set -euo pipefail
+          bad_keys="$(git ls-files | grep -iE '\.(ppk|lic|key|p12|pfx|jks|keystore|tfstate|tfstate\.backup)$|(^|/)\.env(\..+)?$|(^|/)id_(rsa|dsa|ecdsa|ed25519)$' | grep -ivE '\.env\.(example|sample|template)$' || true)"
+          if [ -n "$bad_keys" ]; then
+            echo "Prohibited key/state files: $bad_keys" >&2
+            exit 1
+          fi
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            if grep -q 'PRIVATE KEY' "$f"; then
+              echo "Private key block in $f" >&2
+              exit 1
+            fi
+          done < <(git ls-files '*.pem' '*.ovpn')
+          crlf="$(git ls-files --eol | awk -F'\t' '$1 ~ /^i\/(crlf|mixed)/ && $1 !~ /attr\/-text/ {print $2}')"
+          if [ -n "$crlf" ]; then
+            echo "CRLF files detected: $crlf" >&2
+            exit 1
+          fi
+
+      - name: syntax and conflict markers
+        shell: python3 -I {0}
+        run: |
+          import json, os, subprocess, sys
+          bad = []
+          for f in subprocess.check_output(["git", "ls-files", "-z"]).decode().split("\0"):
+              if not f or not os.path.isfile(f):
+                  continue
+              ext = os.path.splitext(f)[1].lower()
+              if ext == ".sh":
+                  if subprocess.run(["bash", "-n", "./" + f]).returncode != 0:
+                      bad.append(f"bash -n failed: {f}")
+              elif ext == ".py":
+                  try:
+                      compile(open(f, "rb").read(), f, "exec")
+                  except Exception as exc:
+                      bad.append(f"python syntax error in {f}: {exc}")
+              elif ext == ".json":
+                  try:
+                      json.load(open(f, "rb"))
+                  except Exception as exc:
+                      bad.append(f"json syntax error in {f}: {exc}")
+              with open(f, "rb") as fh:
+                  chunk = fh.read(8000)
+                  if b"\0" not in chunk:
+                      fh.seek(0)
+                      for line in fh:
+                          if line.startswith((b"<" * 7 + b" ", b">" * 7 + b" ")):
+                              bad.append(f"conflict marker in {f}")
+                              break
+          if bad:
+              print("\n".join(bad), file=sys.stderr)
+              sys.exit(1)
+
+  flow:
+    if: github.event_name == 'pull_request'
+    name: flow / branch-flow
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enforce Slate dev -> staging -> main branch flow
+        env:
+          SLATE_EVENT_NAME: ${{ github.event_name }}
+          SLATE_BASE_REF: ${{ github.base_ref }}
+          SLATE_HEAD_REF: ${{ github.head_ref }}
+        shell: python3 -I {0}
+        run: |
+          import os, re, sys
+          if os.environ.get("SLATE_EVENT_NAME") != "pull_request":
+              sys.exit(0)
+          base = os.environ.get("SLATE_BASE_REF", "")
+          head = os.environ.get("SLATE_HEAD_REF", "")
+          ok = (
+              (base == "dev" and bool(re.match(r"^(feature|fix|chore|docs|agent|cursor|refactor|test|ci|backmerge)/[a-z0-9._/-]+$", head) or head in ("main", "staging")))
+              or (base == "staging" and bool(head in ("dev", "main") or re.match(r"^(release/v[0-9]+\.[0-9]+(\.[0-9]+)?|backmerge/[a-z0-9._/-]+)$", head)))
+              or (base == "main" and bool(head == "staging" or re.match(r"^hotfix/[a-z0-9._/-]+$", head)))
+              or base not in ("dev", "staging", "main")
+          )
+          if not ok:
+              print(f"ERROR: Disallowed PR flow '{head}' -> '{base}'.", file=sys.stderr)
+              sys.exit(1)
